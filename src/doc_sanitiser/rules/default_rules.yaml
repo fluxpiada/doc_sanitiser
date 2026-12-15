@@ -1,0 +1,119 @@
+# doc_sanitiser — default rules (company-neutral)
+#
+# These rules ship with the package and are used when no --rules file is given.
+# They contain NO organisation-specific terms. For real use, copy this file,
+# add your own blocklist / allow-list / custom recognizers, and pass it with
+#   doc-sanitiser <file> --rules my_rules.yaml
+#
+# Sections:
+#   - presidio:           analyzer config (score threshold)
+#   - regex_patterns:     deterministic regex pass (runs first, in FILE ORDER)
+#   - custom_recognizers: extra pattern recognizers (e.g. a customer-number format)
+#   - blocklist:          known sensitive terms, one recognizer per redaction type
+#   - allow_list:         terms that must NEVER be redacted (exact match)
+#   - allow_patterns:     regexes that must NEVER be redacted
+
+presidio:
+  # Drop Presidio results below this confidence score. 0.0 keeps everything,
+  # 1.0 keeps only certain hits. Presidio's own default is 0.35.
+  score_threshold: 0.4
+
+regex_patterns:
+  # BSN is not here — it is a built-in recognizer with elfproef validation, so
+  # only real BSNs are redacted, not every 9-digit number.
+  - type: EMAIL
+    pattern: '[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}'
+    replacement: "[REDACTED:{type}]"
+
+  # IBAN MUST stay above PHONE: the rules pass substitutes in file order, and a
+  # bank account number ends in a phone-shaped run of digits. With PHONE first,
+  # NL91ABNA0417164300 was redacted as [REDACTED:PHONE].
+  - type: IBAN
+    # Real IBANs are upper-case; matching case-insensitively only widens the
+    # net onto ordinary mixed-case tokens.
+    pattern: '\b[A-Z]{2}\d{2}[A-Z0-9]{4}\d{7}([A-Z0-9]{0,16})\b'
+    ignorecase: false
+    replacement: "[REDACTED:{type}]"
+
+  - type: PHONE
+    # NL formats: 06-12345678, +31 6 12345678, 0031612345678, 030-1234567.
+    # Anchored with a lookbehind (not \b, since "+" is a non-word character)
+    # so it cannot start or end mid-token.
+    pattern: '(?<![A-Za-z0-9])(\+31|0031|0)[1-9][\s\-]?[0-9]{3}[\s\-]?[0-9]{4,6}(?![0-9])'
+    replacement: "[REDACTED:{type}]"
+
+  - type: POSTAL_CODE
+    # NL postal code, e.g. 1234 AB. ignorecase MUST stay false: otherwise the
+    # trailing [A-Z]{2} matches ordinary Dutch words ("3863 en").
+    pattern: '\b[1-9][0-9]{3}\s?[A-Z]{2}\b'
+    ignorecase: false
+    replacement: "[REDACTED:{type}]"
+
+  - type: IP
+    pattern: '\b(?:(?:25[0-5]|2[0-4]\d|[01]?\d\d?)\.){3}(?:25[0-5]|2[0-4]\d|[01]?\d\d?)\b'
+    replacement: "[REDACTED:{type}]"
+
+# Extra pattern recognizers. They count as "your own" recognizers, so they win
+# over allow_patterns (a customer number shaped like an issue key stays redacted).
+custom_recognizers: []
+  # Example:
+  # - name: customer_number
+  #   type: REF
+  #   regex: '\bVT-\d{6}\b'
+  #   score: 0.9
+
+# Known sensitive terms. `type` becomes the marker: [REDACTED:<type>].
+# Matched case-sensitively, as whole words (underscores and hyphens count as
+# separators); a term inside a filename redacts the whole filename.
+blocklist: []
+  # Example:
+  # - term: "Acme Water"
+  #   type: ORG
+  # - term: "Piet Jansen"
+  #   type: NAME
+
+# Terms the Dutch language model tends to mistake for names/organisations but
+# that must stay readable. Also stops "Proces, Werkinstructie"-style comma lists
+# being read as "Surname, Firstname".
+allow_list:
+  # ALM tooling: naming it leaks nothing, redacting it destroys traceability.
+  - "Jira"
+  - "JIRA"
+  - "Jira-issue"
+  - "Testrail"
+  - "TestRail"
+  - "Confluence"
+  - "Bitbucket"
+
+  # Public registers
+  - "Kadaster"
+  - "BAG"
+
+  # General Dutch document vocabulary
+  - "Testscenario"
+  - "Testscenario's"
+  - "Acceptatiecriteria"
+  - "Distributielijst"
+  - "Documentinformatie"
+  - "Referentiedocumentatie"
+  - "Versiebeheer"
+  - "Goedkeuring"
+  - "Procesflow"
+  - "Proces"
+  - "Processtap"
+  - "Werkinstructie"
+  - "Analyse"
+  - "Postcode"
+  - "Straat"
+  - "Huisnummer"
+
+  # Jira status values
+  - "Open"
+  - "Closed"
+  - "Done"
+  - "In Progress"
+  - "To Do"
+
+allow_patterns:
+  # ALM issue keys: ABC-950, P42-1575. The prefix may contain digits (P42).
+  - '[A-Z][A-Z0-9]{1,9}-\d+'

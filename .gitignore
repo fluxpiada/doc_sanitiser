@@ -1,0 +1,15 @@
+__pycache__/
+*.pyc
+/.venv
+/build
+/dist
+*.egg-info
+/output
+.pytest_cache/
+.ruff_cache/
+
+# Your own rules and documents never belong in this (public) repo.
+/my_rules.yaml
+*_sanitised.docx
+*_sanitised.pptx
+*_cleaner_report.json

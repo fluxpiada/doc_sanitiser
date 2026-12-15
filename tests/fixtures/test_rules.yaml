@@ -1,0 +1,77 @@
+# Test rules — FICTIONAL organisations only (Acme, Globex, Initech, Umbrella).
+# A realistic rules file in shape: regexes, a custom recognizer, a typed
+# blocklist and an allow-list, so the tests exercise every engine path without
+# naming any real company.
+
+presidio:
+  score_threshold: 0.4
+
+regex_patterns:
+  - type: EMAIL
+    pattern: '[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}'
+    replacement: "[REDACTED:{type}]"
+  - type: IBAN
+    pattern: '\b[A-Z]{2}\d{2}[A-Z0-9]{4}\d{7}([A-Z0-9]{0,16})\b'
+    ignorecase: false
+    replacement: "[REDACTED:{type}]"
+  - type: PHONE
+    pattern: '(?<![A-Za-z0-9])(\+31|0031|0)[1-9][\s\-]?[0-9]{3}[\s\-]?[0-9]{4,6}(?![0-9])'
+    replacement: "[REDACTED:{type}]"
+  - type: POSTAL_CODE
+    pattern: '\b[1-9][0-9]{3}\s?[A-Z]{2}\b'
+    ignorecase: false
+    replacement: "[REDACTED:{type}]"
+  - type: IP
+    pattern: '\b(?:(?:25[0-5]|2[0-4]\d|[01]?\d\d?)\.){3}(?:25[0-5]|2[0-4]\d|[01]?\d\d?)\b'
+    replacement: "[REDACTED:{type}]"
+  - type: REF
+    pattern: '\bWRICEF\s+\d{3,4}\b'
+    replacement: "[REDACTED:{type}]"
+
+custom_recognizers:
+  - name: customer_number
+    type: REF
+    regex: '\bVT-\d{6}\b'
+    score: 0.9
+
+blocklist:
+  - term: "Acme"
+    type: ORG-INT-A
+  - term: "Globex"
+    type: ORG-INT-G
+  - term: "Initech"
+    type: ORG-EXT-I
+  - term: "Umbrella"
+    type: ORG-EXT-U
+  - term: "EIB"
+    type: SYSTEM
+  - term: "SAP C4/HANA Service Cloud"
+    type: SAP-SUBSYSTEM
+  - term: "SAP C/4HANA"
+    type: SAP-SUBSYSTEM
+  - term: "SAP CPI"
+    type: SAP-SUBSYSTEM
+  - term: "C/4HANA"
+    type: SAP-SUBSYSTEM
+  - term: "C4C"
+    type: SAP-SUBSYSTEM
+  - term: "CPI"
+    type: SAP-SUBSYSTEM
+  - term: "Pakketpost data portal"
+    type: VENDOR-INFRA
+
+allow_list:
+  - "Jira"
+  - "Testrail"
+  - "TestRail"
+  - "SAP"
+  - "Testscripts"
+  - "Testscenario"
+  - "Distributielijst"
+  - "Proces"
+  - "Werkinstructie"
+  - "Open"
+  - "Closed"
+
+allow_patterns:
+  - '[A-Z][A-Z0-9]{1,9}-\d+'
