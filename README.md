@@ -54,11 +54,14 @@ The redacted copy appears in an `output` folder inside the project: `verslag_san
 (or `.pptx`). Add `--output-dir <folder>` to put it elsewhere, and `--report` to also get a list
 of everything that was redacted.
 
-What you see:
+What you see — the two questions are optional, press **Enter** to skip them (see
+[Two optional extras](#two-optional-extras)):
 
 ```text
 ── Document sanitiser ──
   Input  : verslag.docx
+  Blacklist file (.md/.txt) — path, or Enter to skip:
+  After sanitising, review the proper nouns that are left? [y/N]:
   Rules  : default_rules.yaml  (5 regex · 0 blocklist · 30 allow-list terms)
   Engine : Presidio + nl_core_news_lg  (score≥0.40, loaded in 2.1s)
 
@@ -70,6 +73,73 @@ What you see:
 
 > **Windows:** these instructions have **not been tested on a Windows machine**. They use only
 > cross-platform tools (uv, Python), but if something does not work, please open an issue.
+
+---
+
+## Two optional extras
+
+### Your own list of words to hide (a blacklist file)
+
+Some names should *always* go, even when the model doesn't recognise them: a client, a project
+name, a small supplier. Write them in a plain text file, `.md` or `.txt`, one per line:
+
+```markdown
+# Words to hide in the Zeemeeuw documents
+- Zeemeeuw
+- Acme Water
+- Jan de Vries | NAME
+- Project Albatros | PROJECT
+```
+
+- A line starting with `#` is a comment. Bullets (`-`, `*`, `1.`) are optional.
+- A plain line becomes `[REDACTED:CUSTOM]`. Add `| LABEL` to choose the label, e.g. `| NAME` →
+  `[REDACTED:NAME]`.
+- Each term is matched as a whole word, upper or lower case. A term of 2 characters or fewer is
+  refused, because it would never be redacted.
+
+Give the file's path when asked, or pass it directly (repeat `--blocklist` for several files):
+
+```bash
+uv run doc-sanitiser ~/Documents/verslag.docx --blocklist ~/Documents/zeemeeuw.md
+```
+
+```powershell
+uv run doc-sanitiser "C:\Users\YourName\Documents\verslag.docx" --blocklist "C:\Users\YourName\Documents\zeemeeuw.md"
+```
+
+Tip: you can drag the file into the terminal window instead of typing its path.
+
+### Pick the names that are left (proper-noun review)
+
+After sanitising, the tool can list every word that **looks like a name** and is still in the
+document: a capitalised word in the middle of a sentence, or a word the language model sees as a
+name. You choose which ones should go:
+
+```text
+  4 proper noun(s) left in the sanitised text:
+   1. Rijkswaterstaat  (3×)   …het overleg met Rijkswaterstaat over de dijk…
+   2. Belastingdienst  (1×)   De brief van de Belastingdienst kwam…
+   3. Teams  (1×)   …overleggen via Teams aan…
+   4. De Vries  (1×)   Neem contact op met De Vries over…
+  Redact which? [all / none / e.g. 1,3,7-12] (Enter = none): 1,2,4
+```
+
+The document is then sanitised again with your picks added (as `[REDACTED:CUSTOM]`), and you are
+offered to **save them as a blacklist file**. Pass that file with `--blocklist` next time and the
+same words go without asking.
+
+Answer `all`, `none` (or Enter), single numbers, or ranges like `7-12`. To turn the review on
+without the question, add `--review-proper-nouns`. It needs the language model, so it does not
+work together with `--no-presidio`.
+
+The list is a helper, not a guarantee: it also shows ordinary capitalised words (slide labels in
+ALL CAPS, for example), and it cannot spot a name written in lower case.
+
+### In scripts
+
+The questions are only asked when you run the tool yourself in a terminal. When the input comes
+from a script or a pipe, nothing is asked. Add `--no-input` to be sure. With `--no-input`,
+`--review-proper-nouns` only prints the list.
 
 ---
 
@@ -109,7 +179,9 @@ titles for names.
 
 With `--report` you also get `<name>_cleaner_report.json`: a count per type, plus one line per
 redaction with the original text and where it was found (`slide3:notes`, a paragraph number,
-`core:author`). Use it to check what was removed. **The report contains the original sensitive
+`core:author`), the pass that found it (`rule`, `presidio`, or `review` for your picks) and the
+recognizer that matched (`SpacyRecognizer` for the model, `blocklist_ORG` for a blocklist term,
+and so on). Use it to check what was removed. **The report contains the original sensitive
 text — treat it as confidential and don't share it with the sanitised document.**
 
 ---
@@ -151,7 +223,9 @@ A blocklisted term is matched as a whole word, and when it appears inside a file
 (`Acme_Water_offerte.pdf`) the **whole file name** is redacted, since the rest of the name
 would still give it away.
 
-**Too much redacted?** Add the word to `allow_list`. **Something missed?** Add it to `blocklist`.
+**Too much redacted?** Add the word to `allow_list`. **Something missed?** Add it to `blocklist`,
+or put it in a [blacklist file](#your-own-list-of-words-to-hide-a-blacklist-file) if you don't
+want to edit YAML. A term in a blacklist file wins over the same term in `allow_list`.
 
 ---
 
@@ -165,7 +239,10 @@ would still give it away.
   a redaction are untouched.
 - **Organisations are often missed.** The model knows some (`Rabobank`) but misses many others,
   for example `Rijkswaterstaat`, `Belastingdienst` and `Heijmans NV`. Put every organisation that
-  matters to you in your `blocklist`.
+  matters to you in your `blocklist` or a blacklist file. The proper-noun review helps you find
+  them.
+- **With `--no-presidio`, blocklist terms are only applied inside file names**, not in the text:
+  the blocklist is matched by the Presidio pass. The tool warns you when this happens.
 - **The model makes mistakes.** It sometimes redacts an ordinary word (often a capitalised word at
   the start of a sentence, or ALL-CAPS labels on slides) and can miss an unusual name. Tune with
   `allow_list` / `blocklist`.
@@ -211,6 +288,21 @@ text, log = sanitise_text("…", san, where="piece[3]")
 text, log = sanitise_text("Hoofdstuk 2", san, deterministic_only=True)   # heading mode
 blocks, log = sanitise_blocks(blocks, san)           # any dataclass with text/headers/rows
 ```
+
+Blacklist files and the proper-noun review:
+
+```python
+from doc_sanitiser import (load_blocklist_file, build_sanitiser, extend_blocklist,
+                           find_candidates, document_texts)
+
+extra = load_blocklist_file("zeemeeuw.md")                  # [{"term": …, "type": …}]
+san = build_sanitiser("my_rules.yaml", extra_blocklist=extra)
+cands = find_candidates(document_texts(doc), san)          # Candidate(term, count, example)
+san2 = extend_blocklist(san, [{"term": c.term, "type": "CUSTOM"} for c in cands[:3]])
+```
+
+`extend_blocklist` returns a new sanitiser and does not reload spaCy or change `san`. Its log
+entries carry `recognizer == REVIEW_RECOGNIZER`.
 
 `build_sanitiser(use_ner=False)` gives a rules-only sanitiser (no model needed).
 `process_doc(Document)` / `process_pptx(Presentation)` sanitise an opened document in place;

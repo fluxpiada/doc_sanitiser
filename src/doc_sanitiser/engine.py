@@ -29,6 +29,11 @@ Usage:
                   [--no-presidio]           # rules-only, skip Presidio
                   [--no-ner]                # deprecated alias for --no-presidio
                   [--report]                # write _cleaner_report.json
+                  [--blocklist terms.md]    # extra terms, one per line (repeatable)
+                  [--review-proper-nouns]   # pick leftover names to redact as well
+                  [--no-input]              # never ask (scripts)
+
+Run in a terminal without --blocklist / --review-proper-nouns, it asks for both.
 """
 
 from __future__ import annotations
@@ -51,6 +56,14 @@ from docx import Document
 from pptx import Presentation
 from pptx.enum.shapes import MSO_SHAPE_TYPE, PP_PLACEHOLDER
 from pptx.oxml.ns import qn
+
+from .blocklist_file import (
+    DEFAULT_TYPE,
+    BlocklistFileError,
+    load_blocklist_file,
+    load_blocklist_files,
+)
+from .proper_nouns import find_candidates, prompt_save, prompt_selection
 
 # The packaged, company-neutral rules. Callers with their own rules (blocklist,
 # allow-list, custom recognizers) pass `rules_path` explicitly.
@@ -286,6 +299,7 @@ def _build_custom_recognizers(rules: dict) -> list:
             supported_entity="BSN",
             supported_language="nl",
             patterns=[Pattern(name="BSN", regex=r"\b\d{9}\b", score=0.5)],
+            name="nl_bsn_elfproef",
         )
     )
 
@@ -309,25 +323,39 @@ def _build_custom_recognizers(rules: dict) -> list:
                         score=float(entry.get("score", 0.9)),
                     )
                 ],
+                name=f"custom_{entry['name']}",
             )
         )
 
     # (c) Blocklist → one recognizer per redaction type.
-    #
-    # Deliberately NOT Presidio's `deny_list=`: that builds boundaries out of
-    # `\W`, and `_` is a WORD character, so "Acme_Globex.pdf" and
-    # "30-11-2024_EIB" never matched while the hyphenated
-    # "20250506-IT-GLOBEX-EIB" did — inconsistent redaction of the same name in
-    # the same document. We build the same alternation with a boundary of
-    # "not a letter or digit" instead, so underscores separate terms as a
-    # reader would expect. Longest-first so "SAP C/4HANA" wins over "C/4HANA".
+    recognizers.extend(_blocklist_recognizers(rules.get("blocklist", [])))
+
+    return recognizers
+
+
+def _blocklist_recognizers(entries, name: str | None = None) -> list:
+    """One PatternRecognizer per redaction type in `entries` ({term, type}).
+
+    Deliberately NOT Presidio's `deny_list=`: that builds boundaries out of
+    `\\W`, and `_` is a WORD character, so "Acme_Globex.pdf" and
+    "30-11-2024_EIB" never matched while the hyphenated
+    "20250506-IT-GLOBEX-EIB" did — inconsistent redaction of the same name in
+    the same document. We build the same alternation with a boundary of
+    "not a letter or digit" instead, so underscores separate terms as a
+    reader would expect. Longest-first so "SAP C/4HANA" wins over "C/4HANA".
+
+    The recognizer name in the audit log is `blocklist_<TYPE>`, or `name` when
+    given (used to tell terms added at review time apart)."""
+    from presidio_analyzer import Pattern, PatternRecognizer
+
     by_type: dict[str, list[str]] = {}
-    for entry in rules.get("blocklist", []):
+    for entry in entries or []:
         term = entry.get("term")
         rtype = entry.get("type")
         if not term or not rtype:
             continue
         by_type.setdefault(rtype, []).append(str(term))
+    recognizers = []
     for rtype, terms in by_type.items():
         alternation = "|".join(
             re.escape(t) for t in sorted(terms, key=len, reverse=True)
@@ -350,9 +378,9 @@ def _build_custom_recognizers(rules: dict) -> list:
                         score=1.0,
                     )
                 ],
+                name=name or f"blocklist_{rtype}",
             )
         )
-
     return recognizers
 
 
@@ -417,6 +445,7 @@ def apply_presidio_to_text(
             entities=list(sanitiser.entities) or None,
             score_threshold=sanitiser.score_threshold,
             allow_list=list(sanitiser.allow_list) or None,
+            ad_hoc_recognizers=list(sanitiser.extra_recognizers) or None,
         )
     except Exception as exc:  # noqa: BLE001 — never crash on a single piece
         log.append(
@@ -477,11 +506,11 @@ def apply_presidio_to_text(
             continue
         if any(m.start() < end and start < m.end() for m in markers):
             continue
-        recognizer_name = getattr(
-            getattr(r, "recognition_metadata", None),
-            "recognizer_name",
-            r.entity_type,
-        ) or r.entity_type
+        # recognition_metadata is a dict. Until v0.2.0 this was read with
+        # getattr(), which always fell back to the entity type, so the report's
+        # `recognizer` field never named the recognizer.
+        metadata = getattr(r, "recognition_metadata", None) or {}
+        recognizer_name = metadata.get("recognizer_name") or r.entity_type
         candidates.append((start, end, value, rtype, recognizer_name, r.score))
 
     if not candidates:
@@ -559,14 +588,48 @@ class Sanitiser:
     blocklist_multiword: frozenset[str] = frozenset()
     allow_set: frozenset[str] = frozenset()
     entities: tuple[str, ...] = ()
+    # Blocklist recognizers added after build (extend_blocklist). Passed to each
+    # analyze() call as ad-hoc recognizers, so the shared analyzer's registry is
+    # never mutated and the sanitiser extend_blocklist() was called on is unchanged.
+    extra_recognizers: tuple = ()
+
+
+REVIEW_RECOGNIZER = "doc_sanitiser_review"
+
+
+def _merge_blocklist(rules: dict, extra) -> dict:
+    """Return a copy of `rules` with `extra` blocklist entries appended (terms
+    already present are skipped) and removed from `allow_list`: a term the user
+    explicitly asked to redact beats a generic allow-list entry."""
+    extra = list(extra or [])
+    if not extra:
+        return rules
+    rules = dict(rules)
+    existing = [e for e in (rules.get("blocklist") or [])]
+    seen = {str(e.get("term", "")).lower() for e in existing}
+    added = [e for e in extra if str(e["term"]).lower() not in seen]
+    rules["blocklist"] = existing + added
+    drop = {str(e["term"]).lower() for e in extra}
+    rules["allow_list"] = [
+        t for t in (rules.get("allow_list") or []) if str(t).lower() not in drop
+    ]
+    return rules
 
 
 def build_sanitiser(
-    rules_path: Path = DEFAULT_RULES, use_ner: bool = True
+    rules_path: Path = DEFAULT_RULES,
+    use_ner: bool = True,
+    extra_blocklist: list[dict] | None = None,
 ) -> Sanitiser:
     """Build a Sanitiser. `use_ner=True` constructs the Presidio analyzer
-    (which internally loads spaCy nl_core_news_lg); set False for rules-only."""
-    rules = load_rules(rules_path)
+    (which internally loads spaCy nl_core_news_lg); set False for rules-only.
+
+    `extra_blocklist` ({term, type} dicts, e.g. from `load_blocklist_file`) is
+    merged into the rules' blocklist, so those terms get the same word
+    boundaries and whole-filename redaction as terms in the YAML. Note the
+    blocklist itself is applied by the Presidio pass: with `use_ner=False` only
+    the filename redaction uses it."""
+    rules = _merge_blocklist(load_rules(rules_path), extra_blocklist)
     compiled, blocklist = compile_rules(rules)
     score_threshold = float(
         (rules.get("presidio") or {}).get(
@@ -615,6 +678,44 @@ def build_sanitiser(
         # takes the all_fields path and runs recognizers (CRYPTO, DATE_TIME,
         # MEDICAL_LICENSE, …) whose results the candidate loop discards anyway.
         entities=tuple(sorted(set(_PRESIDIO_LABELS) | passthrough_entities)),
+    )
+
+
+def extend_blocklist(sanitiser: Sanitiser, entries: list[dict]) -> Sanitiser:
+    """Return a copy of `sanitiser` that also redacts `entries` ({term, type}),
+    without reloading spaCy (which takes seconds).
+
+    The new terms behave like YAML blocklist terms — same boundaries, score 1.0,
+    whole-filename redaction, removed from the allow-list — and their log entries
+    carry `recognizer == REVIEW_RECOGNIZER`. Requires the Presidio analyzer
+    (the blocklist is applied by that pass)."""
+    if sanitiser.analyzer is None:
+        raise ValueError("extend_blocklist needs the Presidio analyzer (use_ner=True)")
+    known = set(sanitiser.blocklist_terms)
+    new = []
+    for e in entries or []:
+        key = str(e["term"]).strip().lower()
+        if key and key not in known:
+            known.add(key)
+            new.append({"term": str(e["term"]).strip(), "type": str(e["type"])})
+    if not new:
+        return sanitiser
+    blocklist = list(sanitiser.blocklist) + new
+    recognizers = _blocklist_recognizers(new, name=REVIEW_RECOGNIZER)
+    types = {r.supported_entities[0] for r in recognizers}
+    drop = {e["term"].lower() for e in new}
+    allow_list = tuple(t for t in sanitiser.allow_list if str(t).lower() not in drop)
+    terms, multiword = _blocklist_term_sets(blocklist)
+    return dataclasses.replace(
+        sanitiser,
+        blocklist=blocklist,
+        passthrough_entities=sanitiser.passthrough_entities | types,
+        allow_list=allow_list,
+        allow_set=frozenset(allow_list),
+        blocklist_terms=terms,
+        blocklist_multiword=multiword,
+        entities=tuple(sorted(set(sanitiser.entities) | types)),
+        extra_recognizers=tuple(sanitiser.extra_recognizers) + tuple(recognizers),
     )
 
 
@@ -1014,8 +1115,32 @@ def main() -> int:
     parser.add_argument(
         "--report", action="store_true", help="Also write a _cleaner_report.json"
     )
+    parser.add_argument(
+        "--blocklist",
+        type=Path,
+        action="append",
+        default=[],
+        metavar="FILE",
+        help="Extra terms to redact, one per line (.md or .txt; 'term | TYPE' "
+        "sets the label). Repeatable.",
+    )
+    parser.add_argument(
+        "--review-proper-nouns",
+        action="store_true",
+        help="After sanitising, list the proper nouns still in the document and "
+        "pick which to redact as well",
+    )
+    parser.add_argument(
+        "--no-input",
+        action="store_true",
+        help="Never ask questions (for scripts); --review-proper-nouns then only "
+        "lists the candidates",
+    )
     args = parser.parse_args()
     skip_presidio = args.no_presidio or args.no_ner
+    # Ask the optional questions only when a person is at the keyboard and the
+    # flags didn't already answer them; a script or pipe never blocks.
+    interactive = sys.stdin.isatty() and not args.no_input
 
     suffix = args.input.suffix.lower()
     if suffix not in _FORMATS:
@@ -1034,9 +1159,37 @@ def main() -> int:
     print("\n── Document sanitiser ──")
     print(f"  Input  : {args.input}")
 
+    blocklist_paths = list(args.blocklist)
+    if not blocklist_paths and interactive:
+        blocklist_paths = _ask_blocklist_path()
+    try:
+        extra = load_blocklist_files(blocklist_paths)
+    except BlocklistFileError as exc:
+        print(f"  ⚠️  {exc}")
+        return 1
+    if blocklist_paths:
+        names = ", ".join(p.name for p in blocklist_paths)
+        print(f"  Extra  : {len(extra)} term(s) from {names}")
+        if skip_presidio and extra:
+            print(
+                "  ⚠️  --no-presidio: blacklist terms are only applied inside "
+                "filenames. Drop --no-presidio to redact them in the text."
+            )
+
+    review = args.review_proper_nouns
+    if review and skip_presidio:
+        print("  ⚠️  --review-proper-nouns needs the language model; skipped with --no-presidio.")
+        review = False
+    elif not review and interactive and not skip_presidio:
+        review = _ask_yes_no(
+            "  After sanitising, review the proper nouns that are left? [y/N]: "
+        )
+
     try:
         t_load = time.monotonic()
-        sanitiser = build_sanitiser(args.rules, use_ner=not skip_presidio)
+        sanitiser = build_sanitiser(
+            args.rules, use_ner=not skip_presidio, extra_blocklist=extra
+        )
     except ImportError as exc:
         print(f"  ⚠️  Presidio / spaCy not installed: {exc}")
         print("       • re-run with --no-presidio (rules-only), or")
@@ -1064,14 +1217,43 @@ def main() -> int:
     t_start = time.monotonic()
     doc = load(args.input)
     rule_log, ner_log = process(doc, sanitiser)
+
+    picked: list[str] = []
+    if review:
+        candidates = find_candidates(document_texts(doc), sanitiser)
+        print()
+        if args.no_input:
+            prompt_selection(candidates, ask=_no_answer)
+        else:
+            picked = [c.term for c in prompt_selection(candidates)]
+        if picked:
+            # Re-run from the original file rather than patching the output: the
+            # picked terms then also reach filenames, headings and properties
+            # through exactly the same passes as every other blocklist term.
+            sanitiser = extend_blocklist(
+                sanitiser, [{"term": t, "type": DEFAULT_TYPE} for t in picked]
+            )
+            doc = load(args.input)
+            rule_log, ner_log = process(doc, sanitiser)
+            for entry in ner_log:
+                if entry.get("recognizer") == REVIEW_RECOGNIZER:
+                    entry["pass"] = "review"
+        print()
+
     doc.save(output_path)
 
+    review_log = [e for e in ner_log if e.get("pass") == "review"]
+    presidio_log = [e for e in ner_log if e.get("pass") != "review"]
     print(
         f"  ✓ Pass 1 — rules        {len(rule_log):>3} redactions  ({_fmt_counts(rule_log) or '—'})"
     )
     if sanitiser.analyzer is not None:
         print(
-            f"  ✓ Pass 2 — Presidio     {len(ner_log):>3} redactions  ({_fmt_counts(ner_log) or '—'})"
+            f"  ✓ Pass 2 — Presidio     {len(presidio_log):>3} redactions  ({_fmt_counts(presidio_log) or '—'})"
+        )
+    if picked:
+        print(
+            f"  ✓ Review — your picks   {len(review_log):>3} redactions  ({len(picked)} term(s))"
         )
 
     print()
@@ -1085,8 +1267,60 @@ def main() -> int:
             json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8"
         )
         print(f"  ✓ Report: {report_path}")
+    if picked:
+        print()
+        prompt_save(picked, args.output_dir / f"{args.input.stem}_blacklist.md")
     print()
     return 0
+
+
+def document_texts(doc) -> list[str]:
+    """The text of every paragraph `process_doc` / `process_pptx` visits, plus
+    the free-text document properties — what the proper-noun review scans."""
+    if hasattr(doc, "slides"):
+        texts = [p.text for p, _where, _title in iter_pptx_paragraphs(doc)]
+    else:
+        texts = [p.text for p in iter_docx_paragraphs(doc)]
+    props = doc.core_properties
+    for attr in _CORE_PROPS_TO_SANITISE:
+        if attr in _CORE_PROPS_BLANKET_NAME:
+            continue
+        value = getattr(props, attr, "") or ""
+        if isinstance(value, str):
+            texts.append(value)
+    return [t for t in texts if t.strip()]
+
+
+def _no_answer(_prompt: str) -> str:
+    raise EOFError
+
+
+def _ask_yes_no(prompt: str) -> bool:
+    try:
+        return input(prompt).strip().lower() in {"y", "yes", "j", "ja"}
+    except EOFError:
+        return False
+
+
+def _ask_blocklist_path() -> list[Path]:
+    """Ask for an optional blacklist file until a readable one is given or the
+    answer is empty. Accepts a path dragged into the terminal (quoted, or with
+    backslash-escaped spaces)."""
+    while True:
+        try:
+            raw = input("  Blacklist file (.md/.txt) — path, or Enter to skip: ")
+        except EOFError:
+            return []
+        raw = raw.strip().strip("\"'").replace("\\ ", " ")
+        if not raw:
+            return []
+        path = Path(raw).expanduser()
+        try:
+            load_blocklist_file(path)
+        except BlocklistFileError as exc:
+            print(f"  ⚠️  {exc}")
+            continue
+        return [path]
 
 
 if __name__ == "__main__":

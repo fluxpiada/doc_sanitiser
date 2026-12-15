@@ -1,6 +1,6 @@
 [project]
 name = "doc-sanitiser"
-version = "0.1.0"
+version = "0.2.0"
 description = "Offline redaction of personal and company-sensitive data in Dutch Word and PowerPoint documents (rules + Presidio/spaCy)"
 readme = "README.md"
 license = "GPL-3.0-or-later"
